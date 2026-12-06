@@ -155,6 +155,16 @@ def agent_get(target: str) -> Optional[Dict[str, Any]]:
     return data
 
 
+def agent_list() -> List[Dict[str, Any]]:
+    """List every agent across ALL workspaces.
+
+    Herdr agent names are a machine-wide namespace (one name = one pane across
+    all teams), so uniqueness must be checked globally, not per workspace.
+    """
+    data = _json(["agent", "list"])
+    return (data.get("result") or {}).get("agents") or []
+
+
 def pane_list(workspace_id: str) -> List[Dict[str, str]]:
     """List panes in a workspace. Returns [{pane_id, tab_id, label}, ...].
 
@@ -192,3 +202,14 @@ def pane_send_text(pane_id: str, text: str) -> None:
 def pane_read(pane_id: str, source: str = "recent-unwrapped") -> str:
     """Read pane output. Returns raw text."""
     return _raw(["pane", "read", pane_id, "--source", source])
+
+
+def pane_process_info(pane_id: str) -> Dict[str, Any]:
+    """Foreground processes of a pane, used to tell whether a command really started."""
+    data = _json(["pane", "process-info", "--pane", pane_id])
+    return data["result"]["process_info"]
+
+
+def pane_send_key(pane_id: str, key: str) -> None:
+    """Send a single key press (for example Enter) to a pane."""
+    _json(["pane", "send-keys", pane_id, key])

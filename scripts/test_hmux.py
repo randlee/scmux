@@ -35,6 +35,14 @@ def make_cfg(pane):
 
 
 class TestHerdrRegistration(unittest.TestCase):
+    def setUp(self):
+        # The name-collision guard reads herdr's machine-wide agent names. Unit
+        # tests must not shell out to a real herdr: a test machine may hold
+        # agents whose names collide with the fixtures.
+        guard = patch.object(backend, "agent_list", return_value=[])
+        guard.start()
+        self.addCleanup(guard.stop)
+
     def test_session_registration_orders_rename_run_wait_rename_confirm(self):
         pane = core.Pane(
             name="worker",
@@ -140,12 +148,15 @@ class TestHerdrRegistration(unittest.TestCase):
              patch.object(backend, "pane_run"), \
              patch.object(backend, "agent_get", return_value=None) as get, \
              patch.object(hmux.time, "sleep"), \
+             patch.dict(os.environ, {"HMUX_AGENT_WAIT": "1"}, clear=False), \
              contextlib.redirect_stderr(stderr):
             result = hmux.run_session(make_cfg(pane), "team", False, shell="bash")
 
         self.assertEqual(result, 1)
-        self.assertEqual(get.call_count, 30)
-        self.assertIn("WARN: timed out waiting for Herdr agent in pane pane", stderr.getvalue())
+        # The wait is deadline-based (HMUX_AGENT_WAIT), not a fixed 30 attempts:
+        # assert it polled and gave up, without pinning the retry count.
+        self.assertGreaterEqual(get.call_count, 1)
+        self.assertIn("never detected an agent in pane pane", stderr.getvalue())
         self.assertIn("herdr agent rename pane worker", stderr.getvalue())
 
     def test_spawn_registration_uses_herdr_backend_and_reports_add_member_error(self):
