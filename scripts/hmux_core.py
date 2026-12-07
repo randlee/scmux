@@ -22,6 +22,7 @@ No herdr/tmux dependency. Pure functions only.
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import shutil
@@ -48,6 +49,7 @@ __all__ = [
     "dry_run_projection",
     "resolve_binary",
     "env_file_path",
+    "resolve_resume_session_id",
 ]
 
 # Spawn default-model resolution (rmux:73-79). Faithful: codex|gemini|hermes
@@ -125,6 +127,7 @@ class Pane:
     env: Dict[str, str] = field(default_factory=dict)
     agent: str = ""                    # explicit agent field
     alias: str = ""                    # ATM roster alias / Herdr target
+    agent_type: str = ""               # ATM roster agent_type (e.g. "dev")
     prompt: str = ""                   # trailing prompt appended to command
 
 
@@ -210,6 +213,7 @@ def load_config(config_path: str) -> RmuxConfig:
                 env=dict(p.get("env", {})),
                 agent=p.get("agent", ""),
                 alias=p.get("alias", ""),
+                agent_type=p.get("agent_type", ""),
                 prompt=p.get("prompt", ""),
             ))
         windows.append(Window(
@@ -281,6 +285,66 @@ def resolve_pane_label(pane: Pane) -> str:
     return pane.name
 
 
+def resolve_pane_tool(pane: Pane) -> str:
+    """Infer the harness tool for a pane: 'claude', 'codex', or '' (unknown)."""
+    if pane.model:
+        return "claude"
+    cmd = (pane.command or "").lstrip()
+    if cmd.startswith("codex"):
+        return "codex"
+    return ""
+
+
+def resolve_resume_session_id(project_dir: str, tool: str, identity: str) -> str:
+    """Look up the most recent native session id for a member in
+    `<project_dir>/.sc/sessions/<tool>/`.
+
+    Scans `<timestamp>-<session-id>.json` session records (skipping
+    `idle-`/`active-` markers), matches on `atm_identity`, and returns the
+    `native_session_id` (falling back to `session_id`) of the record with the
+    newest `updated_at`/`started_at`. Returns '' when nothing matches.
+    """
+    if not project_dir or not tool or not identity:
+        return ""
+    sessions_dir = os.path.join(project_dir, ".sc", "sessions", tool)
+    if not os.path.isdir(sessions_dir):
+        return ""
+    try:
+        entries = os.listdir(sessions_dir)
+    except OSError:
+        return ""
+    best_sid = ""
+    best_ts = ""
+    for name in entries:
+        if not name.endswith(".json"):
+            continue
+        if name.startswith("idle-") or name.startswith("active-"):
+            continue
+        path = os.path.join(sessions_dir, name)
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        if data.get("atm_identity") != identity:
+            continue
+        sid = data.get("native_session_id") or data.get("session_id") or ""
+        if not sid:
+            continue
+        transcript = data.get("transcript_path") or ""
+        if transcript and not os.path.isfile(os.path.expanduser(transcript)):
+            # Session record points at a transcript that no longer exists;
+            # the native session is gone (crashed attempt), so skip it.
+            continue
+        ts = str(data.get("updated_at") or data.get("started_at") or "")
+        if ts > best_ts:
+            best_ts = ts
+            best_sid = sid
+    return best_sid
+
+
 def build_init_cmd(pane: Pane, config_dir: str, mode: str, shell: str = "") -> str:
     """Build the init command for a pane.
 
@@ -336,7 +400,7 @@ def build_init_cmd(pane: Pane, config_dir: str, mode: str, shell: str = "") -> s
     return "; ".join(parts)
 
 
-def build_pane_commands(pane: Pane, team: str, shell: str = "") -> str:
+def build_pane_commands(pane: Pane, team: str, shell: str = "", resume_session_id: str = "") -> str:
     """Build the agent full command for a config pane (session + launch modes).
 
     `team` is the session default team (from resolve_team(cfg, "session")).
@@ -346,6 +410,10 @@ def build_pane_commands(pane: Pane, team: str, shell: str = "") -> str:
                  `--teammate-mode tmux` DROPPED per ruling).
     raw pane   -> passthrough of pane.command (codex/gemini/hermes/shell).
 
+    When `resume_session_id` is non-empty, the command resumes that session:
+      * codex -> `codex resume <sid> <original flags>`
+      * claude -> `--resume <sid>` injected after the model.
+
     `shell` selects argument quoting: "bash" (shlex/POSIX) or "pwsh" (single
     quotes). Empty resolves via HMUX_SHELL then platform.
     """
@@ -353,6 +421,8 @@ def build_pane_commands(pane: Pane, team: str, shell: str = "") -> str:
     q = lambda v: quote(v, shell)  # noqa: E731
     if pane.model:
         cmd = f"{resolve_binary('claude')} --model {q(pane.model)} --dangerously-skip-permissions"
+        if resume_session_id:
+            cmd += f" --resume {q(resume_session_id)}"
         agent_name = resolve_trio_identity(pane)
         if agent_name:
             atm_team = pane.env.get("ATM_TEAM", "") or team
@@ -366,6 +436,10 @@ def build_pane_commands(pane: Pane, team: str, shell: str = "") -> str:
         return cmd
 
     cmd = pane.command or ""
+    if resume_session_id:
+        stripped = cmd.lstrip()
+        if stripped.startswith("codex"):
+            cmd = f"codex resume {q(resume_session_id)}" + stripped[len("codex"):]
     if pane.prompt:
         cmd = f"{cmd} {pane.prompt}".strip()
     return cmd
@@ -423,7 +497,7 @@ def _dry_run_agent_line(pane: Pane) -> Optional[str]:
 
 
 def dry_run_projection(cfg: RmuxConfig, team: str, *, mode: str = "session",
-                       shell: str = "") -> str:
+                       shell: str = "", resume: bool = False) -> str:
     """Render a dry-run projection matching rmux --dry-run, modulo the
     ratified deltas (no --teammate-mode tmux; workspace key = ATM_TEAM).
 
@@ -432,12 +506,16 @@ def dry_run_projection(cfg: RmuxConfig, team: str, *, mode: str = "session",
 
     `shell` selects the init/command dialect ("bash" or "pwsh"); empty
     resolves via HMUX_SHELL then platform.
+
+    `resume` looks up each member's most recent .sc session and renders the
+    resume command (or a "starting fresh" note).
     """
     if mode != "session":
         raise NotImplementedError(f"dry_run_projection mode={mode!r} not implemented in S-1")
 
     lines: List[str] = []
-    lines.append(f"=== hmux dry-run: {team} ===")
+    resume_tag = "  [--resume]" if resume else ""
+    lines.append(f"=== hmux dry-run: {team} ==={resume_tag}")
     lines.append("")
     if os.path.isfile(cfg.env_file):
         lines.append(f"Repo env file: {cfg.env_file}")
@@ -463,7 +541,16 @@ def dry_run_projection(cfg: RmuxConfig, team: str, *, mode: str = "session",
                 lines.append(f"    {agent_line}")
             if pane.prompt:
                 lines.append(f"    prompt: {pane.prompt}")
-            full = build_pane_commands(pane, team, shell=shell)
+            resume_sid = ""
+            if resume:
+                resume_sid = resolve_resume_session_id(
+                    cfg.env_dir, resolve_pane_tool(pane), resolve_pane_label(pane)
+                )
+                if resume_sid:
+                    lines.append(f"    resume: session {resume_sid}")
+                else:
+                    lines.append("    resume: none found (starting fresh)")
+            full = build_pane_commands(pane, team, shell=shell, resume_session_id=resume_sid)
             if full:
                 lines.append(f"    cmd: {full}")
         lines.append("")

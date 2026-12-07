@@ -7,6 +7,23 @@ on:
     branches: [develop, main]
 
 jobs:
+  launcher-tests:
+    name: hmux launcher tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Unit tests (hmux + hmux_core)
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet pytest
+          python -m pytest scripts/test_hmux.py scripts/test_hmux_core.py -q
+
   fmt:
     name: Format check
     runs-on: ubuntu-latest
