@@ -1,3 +1,16 @@
+---
+required_variables:
+  - description
+  - worktree_path
+  - branch
+  - pr_target
+defaults:
+  task_id: ""
+  sprint: ""
+  deliverables: []
+  acceptance_criteria: []
+  references: []
+---
 <atm-task id="{{ task_id }}" sprint="{{ sprint }}" assignee="arch-cmux">
   <description>{{ description }}</description>
 
