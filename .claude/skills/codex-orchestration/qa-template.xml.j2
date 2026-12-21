@@ -1,3 +1,16 @@
+---
+required_variables:
+  - task_id
+  - sprint
+  - description
+  - pr_number
+  - branch
+  - worktree_path
+defaults:
+  commits: ""
+  deliverables: []
+  references: []
+---
 <atm-qa-task id="{{ task_id }}" sprint="{{ sprint }}" assignee="quality-mgr">
   <description>{{ description }}</description>
 
